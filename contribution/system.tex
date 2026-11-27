@@ -180,6 +180,11 @@ follow.
 \section{Detailed Architecture Design}%
 \label{sec:sys:design}
 
+The algorithms of this section are written as simplified pseudo-code that keeps
+only the steps needed to follow the design. The complete versions of the longest
+ones, \Cref{algo:sys:place,algo:sys:cycle,algo:sys:generate,algo:sys:select},
+with every test and parameter, are given in \Cref{app:algorithms}.
+
 \subsection{Perception}%
 \label{subsec:sys:perception}
 
@@ -458,36 +463,26 @@ Finally, a spotted label is considered to face the camera that detected it.
 Although this does not provide its exact normal, it gives the side from which the
 label should later be approached.
 
-\begin{algorithm}[!htb]
+\begin{algorithm}[H]
     \caption{PlaceObservation}%
     \label{algo:sys:place}
-    \KwRequire{$K$, $(\mathbf{p}_c, R_c)$, cloud $\mathcal{C}$, map $\mathcal{M}$,
-        and either corners $Q$ (decoded) or a region $B$ (detected)}
-    \KwEnsure{$(\mathbf{p}, \mathbf{n}) \in \reals^3 \times \reals^3$, or $\bot$}
-    \eIf{$Q$ is given}{
-        $(R_q, \mathbf{t}_q) \gets \textsc{PnP}(Q, c, K)$ \tcp*[r]{decoded code}
-        $\alpha \gets \angle(-\mathbf{t}_q,\, R_q \mathbf{e}_z)$\;
-        \lIf{$\alpha > \alpha_{\max}$}{\KwRet$\bot$}
-        $\mathbf{u} \gets \textsc{centroid}(Q)$\;
-    }{
-        $\mathbf{u} \gets \textsc{centre}(B)$\;
+    \KwRequire{a decoded code (corners $Q$) or a detected label (region $B$),
+        camera pose $(\mathbf{p}_c, R_c)$, \gls{abb:lidar} cloud, map $\mathcal{M}$}
+    \KwEnsure{position $\mathbf{p}$ and facing direction $\mathbf{n}$, or $\bot$}
+    \If{the code is decoded}{
+        estimate its orientation from $Q$\;
+        \lIf{it is seen too obliquely}{\KwRet$\bot$}
     }
-    $\rho \gets R_c \cdot \iota\!\left( K^{-1}\tilde{\mathbf{u}} \,/\, \lVert K^{-1}\tilde{\mathbf{u}} \rVert \right)$ \tcp*[r]{world ray, \Cref{eq:sys:ray}}
-    $r \gets \textsc{RangeLidar}(\mathbf{p}_c, \rho, \mathcal{C})$\;
-    \If{$r = \bot$ or $r > r_{\max}$}{
-        \lIf{$Q$ is given}{\KwRet$\bot$ \tcp*[f]{a read code is always close}}
-        $r \gets \textsc{RangeMap}(\mathbf{p}_c, \rho, \mathcal{M})$ \tcp*[r]{first occupied cell}
+    $\rho \gets$ ray from the camera through the observation \tcp*[r]{\Cref{eq:sys:ray}}
+    $r \gets$ \gls{abb:lidar} range along $\rho$\;
+    \If{$r$ is missing or beyond the trusted range}{
+        \lIf{the code is decoded}{\KwRet$\bot$ \tcp*[f]{a read code is always close}}
+        $r \gets$ distance to the first occupied cell of $\mathcal{M}$ along $\rho$\;
     }
-    \lIf{$r = \bot$}{\KwRet$\bot$}
+    \lIf{no distance is found}{\KwRet$\bot$}
     $\mathbf{p} \gets \mathbf{p}_c + r\,\rho$\;
-    \eIf{$Q$ is given}{
-        \lIf{$r \notin \mathcal{E}$}{\KwRet$\bot$ \tcp*[f]{reading envelope, \Cref{eq:sys:envelope}}}
-        $\mathbf{n} \gets R_c \cdot \iota(R_q \mathbf{e}_z)$, oriented towards $\mathbf{p}_c$\;
-    }{
-        $\hat{d} \gets f_x \, c \,/\, w(B)$\;
-        \lIf{$\lVert \mathbf{p} - \mathbf{p}_c \rVert \notin [\kappa_{lo}\hat{d},\, \kappa_{hi}\hat{d}]$}{\KwRet$\bot$}
-        $\mathbf{n} \gets -\Pi_{xy}\,\rho \,/\, \lVert \Pi_{xy}\,\rho \rVert$ \tcp*[r]{direction of approach}
-    }
+    \lIf{$\mathbf{p}$ fails the envelope or plausibility check}{\KwRet$\bot$}
+    $\mathbf{n} \gets$ code normal if decoded, direction of approach otherwise\;
     \KwRet$(\mathbf{p}, \mathbf{n})$\;
 \end{algorithm}
 
@@ -566,33 +561,27 @@ instant rather than the instant at which the image arrives. Without this
 correction, the same label observed while approaching and leaving could be placed
 at two different positions in the map.
 
-\begin{algorithm}[!htb]
+\begin{algorithm}[H]
     \caption{PerceptionCycle}%
     \label{algo:sys:cycle}
-    \KwRequire{vehicle $i$, cycle index $k$, map $\mathcal{M}$, history $H$ (length 2)}
+    \KwRequire{vehicle $i$, cycle index $k$, shared map $\mathcal{M}$}
     \KwEnsure{$\mathcal{M}$ updated}
-    $(D, r) \gets \textsc{Lidar}(i)$\;
-    $\mathcal{M}.\textsc{IntegrateOccupancy}(\mathbf{p}_i, D, r)$\;
-    $\mathcal{M}.\textsc{Announce}(i, \mathbf{p}_i)$\;
-    push (poses of $L$ and $R$, cloud $\mathcal{C}$) onto $H$\;
-    \lIf{$\lvert H \rvert < 2$}{\KwRet\tcp*[f]{one frame of render lag}}
-    $(\mathbf{p}_c, R_c, \mathcal{C}) \gets H[t-1]$\;
-    \For{$\mathrm{cam} \in \{L, R\}$}{
-        $I \gets \textsc{Image}(\mathrm{cam})$\;
-        \For{$(\ell, Q) \in \textsc{Decode}(I)$}{
-            \lIf{$\ell \notin \mathcal{F}$}{\Continue \tcp*[f]{foreign identifier}}
-            $o \gets \textsc{PlaceObservation}(Q, K, \mathbf{p}_c, R_c, \mathcal{C}, \mathcal{M})$\;
-            \lIf{$o \neq \bot$}{$\mathcal{M}.\textsc{WriteRead}(\ell, o)$}
+    integrate the \gls{abb:lidar} revolution into the occupancy of $\mathcal{M}$\;
+    publish the position of vehicle $i$ in $\mathcal{M}$\;
+    use the camera poses and cloud of the previous cycle \tcp*[r]{render lag}
+    \For{each lateral camera}{
+        \For{each code decoded in its image}{
+            \lIf{its identifier is not in the warehouse format}{\Continue}
+            place it with \textsc{PlaceObservation}\;
+            \lIf{accepted}{store it as read}
         }
-        \If{$\mathrm{cam} \equiv k \pmod 2$}{
-            \For{$(\kappa, B) \in \textsc{Detect}(I)$}{
-                $o \gets \textsc{PlaceObservation}(B, K, \mathbf{p}_c, R_c, \mathcal{C}, \mathcal{M})$\;
-                \lIf{$o = \bot$}{\Continue}
-                \lIf{$\kappa = \mathrm{qr}$}{$\mathcal{M}.\textsc{WriteSpotted}(o)$}
-                \lElse{$\mathcal{M}.\textsc{MarkSemantic}(o.\mathbf{p})$}
+        \If{it is this camera's turn to run the detector}{
+            \For{each label or carton detected in its image}{
+                place it with \textsc{PlaceObservation}\;
+                \lIf{accepted}{store a label as spotted, or mark a carton}
             }
         }
-        $\mathcal{M}.\textsc{IntegrateCoverage}(\mathbf{p}_c, R_c \mathbf{e}_x)$\;
+        update the oriented coverage seen by this camera\;
     }
 \end{algorithm}
 
@@ -1127,31 +1116,22 @@ Although the three families come from different layers of the map and represent
 very different kinds of work, they are expressed as the same tuple and can
 therefore be compared without any additional rule.
 
-\begin{algorithm}[!htb]
+\begin{algorithm}[H]
     \caption{GenerateCandidates}%
     \label{algo:sys:generate}
-    \KwRequire{map $\mathcal{M}$}
+    \KwRequire{shared map $\mathcal{M}$}
     \KwEnsure{a list of candidates $\Gamma$}
     $\Gamma \gets \emptyset$\;
-    \For{each track in $\mathcal{M}$ not blacklisted and below the top shelf}{
-        $\mathbf{n} \gets$ side imposed by the surrounding structure\;
-        $D \gets$ distance set for the current attempt count\;
-        $\mathbf{q} \gets \textsc{ObservationPose}(\text{track position}, \mathbf{n}, D, \mathcal{M})$\;
-        \lIf{$\mathbf{q} \neq \bot$}{add a \textsc{Read} candidate with utility $U_{\text{read}}$}
+    \For{each spotted label still to be read}{
+        add a \textsc{Read} candidate facing the label\;
     }
-    \For{each side $\sigma$}{
-        collect occupied cells whose free neighbour on $\sigma$ is uncovered\;
-        group them by 1\,m horizontally and 0.5\,m vertically\;
-        \For{each group of at least 3 cells}{
-            $\mathbf{q} \gets \textsc{ObservationPose}(\text{group centre}, \sigma, D, \mathcal{M})$\;
-            \lIf{$\mathbf{q} \neq \bot$}{add a \textsc{Cover} candidate with utility from \Cref{eq:sys:utility}}
-        }
+    \For{each group of surfaces never seen from a readable side}{
+        add a \textsc{Cover} candidate facing the group\;
     }
-    group the frontier cells by 2\,m\;
-    \For{each group}{
-        $\mathbf{q} \gets$ nearest occupiable pose at the exploration altitude\;
-        \lIf{$\mathbf{q} \neq \bot$}{add an \textsc{Explore} candidate with utility from \Cref{eq:sys:utility}}
+    \For{each group of frontier cells}{
+        add an \textsc{Explore} candidate next to the group\;
     }
+    remove the candidates that have no usable pose \tcp*[r]{\Cref{algo:sys:obspose}}
     \KwRet$\Gamma$\;
 \end{algorithm}
 
@@ -1332,25 +1312,19 @@ Finally, once a candidate has been selected, the vehicle announces it in the
 shared map before starting the flight. The announcement, its expiration, and its
 release are described in \Cref{sec:sys:claims}.
 
-\begin{algorithm}[!htb]
+\begin{algorithm}[H]
     \caption{SelectTarget}%
     \label{algo:sys:select}
-    \KwRequire{vehicle position $\mathbf{p}$, candidate list $\Gamma$, map $\mathcal{M}$, guide advice $A$, weight $\lambda$}
+    \KwRequire{vehicle position $\mathbf{p}$, candidate list $\Gamma$, map $\mathcal{M}$, guide advice $A$}
     \KwEnsure{the selected candidate, or $\bot$}
-    $\Gamma \gets \{\, \gamma \in \Gamma : \gamma$ not blacklisted and visited fewer than 3 times $\}$\;
-    \For{each $\gamma \in \Gamma$}{
-        $\bar{s}(\gamma) \gets$ score with the straight-line distance \tcp*[r]{\Cref{eq:sys:score,eq:sys:bound}}
+    remove the blacklisted candidates and those visited three times\;
+    score every candidate with the straight-line distance \tcp*[r]{upper bound}
+    \For{each of the six best candidates}{
+        compute a route to its observation pose \tcp*[r]{\Cref{algo:sys:route}}
+        \lIf{no route exists}{\Continue \tcp*[f]{unreachable, discarded}}
+        rescore it with the length of the route \tcp*[r]{\Cref{eq:sys:score}}
     }
-    sort $\Gamma$ by decreasing $\bar{s}$\;
-    $\mathit{best} \gets \bot$\;
-    \For{each $\gamma$ among the six first}{
-        $\mathit{route} \gets \textsc{Route}(\mathbf{p}, \text{pose of } \gamma, \text{altitude of } \gamma)$ \tcp*[r]{\Cref{algo:sys:route}}
-        \lIf{$\mathit{route} = \bot$}{\Continue \tcp*[f]{unreachable, discarded}}
-        $L \gets$ length of the route\;
-        $s(\gamma) \gets$ score with $L$ \tcp*[r]{\Cref{eq:sys:score}}
-        \lIf{$\mathit{best} = \bot$ or $s(\gamma) > s(\mathit{best})$}{$\mathit{best} \gets \gamma$}
-    }
-    \KwRet$\mathit{best}$\;
+    \KwRet the candidate with the highest score, or $\bot$ if none remains\;
 \end{algorithm}
 
 \FloatBarrier
